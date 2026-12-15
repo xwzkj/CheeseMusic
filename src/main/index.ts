@@ -6,9 +6,80 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import ElectronStore from 'electron-store'
 // const fs = require('fs')
 import * as fs from 'fs'
-import netease from 'NeteaseCloudMusicApi'
+// @ts-ignore 增强版接口库没有提供默认导出的类型声明
+import netease from '@neteasecloudmusicapienhanced/api'
+// @ts-ignore 同上
+import generateConfig from '@neteasecloudmusicapienhanced/api/generateConfig.js'
 
 console.log('奶酪音乐 ©丸子');
+
+const NETEASE_ANONYMOUS_TOKEN_PATH = join(os.tmpdir(), 'anonymous_token')
+const NETEASE_XEAPI_KEY_PATH = join(os.tmpdir(), 'xeapi_public_key')
+let neteaseConfigReady: Promise<void> | null = null
+let neteaseConfigRunning = false
+
+function readAnonymousToken() {
+  try {
+    return fs.readFileSync(NETEASE_ANONYMOUS_TOKEN_PATH, 'utf-8').trim()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 增强版接口库请求播放地址时依赖临时目录里的 anonymous_token 和
+ * xeapi_public_key，首次运行（或临时目录被清空后）需要自行生成。
+ */
+async function prepareNeteaseConfig() {
+  if (neteaseConfigRunning) return
+  neteaseConfigRunning = true
+  try {
+    const hasKey = () => fs.existsSync(NETEASE_XEAPI_KEY_PATH)
+    if (hasKey()) return
+    await generateConfig()
+    // 首次生成可能受网络波动影响，失败时再补一次
+    if (!hasKey()) {
+      await generateConfig()
+    }
+    if (!hasKey()) {
+      console.warn('[netease] 缺少 xeapi_public_key，播放地址可能不可用')
+    }
+  } catch (e) {
+    console.log('wyyapi config', e)
+  } finally {
+    neteaseConfigRunning = false
+  }
+}
+
+function ensureNeteaseConfig() {
+  if (!neteaseConfigReady) {
+    neteaseConfigReady = prepareNeteaseConfig().catch(() => {})
+  }
+  return neteaseConfigReady
+}
+
+/**
+ * 接口库会在首次加载请求模块时缓存当时的游客 token；这里每次请求都从文件
+ * 读取最新值，未登录时显式带上 MUSIC_A，避免缓存到空 token 后无法直链。
+ */
+function attachAnonymousToken(data: any) {
+  const token = readAnonymousToken()
+  if (!token) return data
+  const args = data ?? {}
+  if (typeof args.cookie === 'string') {
+    if (!/(?:^|;\s*)(?:MUSIC_U|MUSIC_A)=/.test(args.cookie)) {
+      return { ...args, cookie: args.cookie ? `${args.cookie}; MUSIC_A=${token}` : `MUSIC_A=${token}` }
+    }
+    return args
+  }
+  if (args.cookie && typeof args.cookie === 'object') {
+    if (!args.cookie.MUSIC_U && !args.cookie.MUSIC_A) {
+      return { ...args, cookie: { ...args.cookie, MUSIC_A: token } }
+    }
+    return args
+  }
+  return { ...args, cookie: `MUSIC_A=${token}` }
+}
 
 
 let mainWindow: BrowserWindow;
@@ -57,6 +128,8 @@ app.on('ready', async () => {
 
   primaryDisplay = screen.getPrimaryDisplay();
   store = new ElectronStore<conf>()
+  // 提前生成增强版接口库需要的临时配置，避免首次播放时才等待
+  void ensureNeteaseConfig()
   // 监听 cookie 变化，用于登录
   session.defaultSession.cookies.on("changed", (event, cookie, cause, removed) => {
     if (cookie.domain == '.music.163.com' && cookie.name == 'MUSIC_U' && !removed) {
@@ -78,8 +151,13 @@ app.on('ready', async () => {
   // 往亦晕音乐api 本地处理
   ipcMain.handle('netease', async (_, path, data) => {
     try {
-      let func = netease[path as keyof typeof netease] as Function
-      let res = await func(data)
+      await ensureNeteaseConfig()
+      const api = netease as unknown as Record<string, Function>
+      let func = api[path]
+      if (typeof func !== 'function') {
+        throw new Error(`未知的网易云 API：${path}`)
+      }
+      let res = await func(attachAnonymousToken(data))
       return { data: res.body };
     } catch (e) {
       console.log('wyyapi', e);

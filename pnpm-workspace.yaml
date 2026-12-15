@@ -1,0 +1,7 @@
+packages:
+  - .
+allowBuilds:
+  electron: true
+  esbuild: true
+  sharp: true
+  vue-demi: true
